@@ -29,6 +29,13 @@ class Event(Base):
     request_id = mapped_column(String(64), nullable=True, index=True)
     processing_started_at = mapped_column(DateTime(timezone=True), nullable=True)
     traceparent = mapped_column(String(55), nullable=True)
+    replayed_from_event_id = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("events.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
 
 
 class DeliveryAttempt(Base):

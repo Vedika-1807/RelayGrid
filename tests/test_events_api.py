@@ -147,6 +147,7 @@ def test_replay_creates_a_new_event(database):
         replay = receiver.replay_event(original.id, request(), Response(), db, None)
         assert replay.id != original.id
         assert replay.event_type == original.event_type
+        assert replay.replayed_from_event_id == original.id
         page = receiver.list_events(limit=50, offset=0, status=None, event_type=None, db=db, _=None)
         assert page.total == 2
 
@@ -232,3 +233,66 @@ def test_test_webhook_route_is_gated_by_env_flag(client, monkeypatch):
     enabled = client.post("/webhooks/test", json={"hello": "world"})
     assert enabled.status_code == 200
     assert enabled.json()["received"] is True
+def test_replay_failed_events_dry_run_and_idempotency(database):
+    with database() as db:
+        failed_a = Event(event_type="order.failed", payload={"n": 1}, status="failed")
+        failed_b = Event(event_type="order.failed", payload={"n": 2}, status="failed")
+        pending = Event(event_type="order.failed", payload={"n": 3}, status="pending")
+        db.add_all([failed_a, failed_b, pending])
+        db.commit()
+        db.refresh(failed_a)
+        db.refresh(failed_b)
+
+        dry_res = Response()
+        dry_run = receiver.replay_failed_events(
+            receiver.BatchReplayRequest(limit=10, event_type="order.failed", dry_run=True),
+            request("dry-run-req"),
+            dry_res,
+            idempotency_key=None,
+            db=db,
+            _=None,
+        )
+        assert dry_res.status_code == 200
+        assert dry_run.dry_run is True
+        assert dry_run.matched == 2
+        assert dry_run.replayed == 0
+        assert set(dry_run.matched_event_ids) == {failed_a.id, failed_b.id}
+
+        first = receiver.replay_failed_events(
+            receiver.BatchReplayRequest(limit=10, event_type="order.failed", dry_run=False),
+            request("batch-1"),
+            Response(),
+            idempotency_key="batch-key-1",
+            db=db,
+            _=None,
+        )
+        assert first.matched == 2
+        assert first.replayed == 2
+        assert first.skipped == 0
+
+        replayed_rows = db.scalars(
+            select(Event).where(Event.id.in_(first.replay_event_ids))
+        ).all()
+        assert {row.replayed_from_event_id for row in replayed_rows} == {failed_a.id, failed_b.id}
+
+        second = receiver.replay_failed_events(
+            receiver.BatchReplayRequest(limit=10, event_type="order.failed", dry_run=False),
+            request("batch-2"),
+            Response(),
+            idempotency_key="batch-key-1",
+            db=db,
+            _=None,
+        )
+        assert second.matched == 2
+        assert second.replayed == 0
+        assert second.skipped == 2
+
+
+def test_replay_failed_events_rejects_out_of_bounds_limit(client):
+    response = client.post(
+        "/v1/events/replay-failed",
+        headers={"X-Request-ID": "bad-limit"},
+        json={"limit": 101},
+    )
+    assert response.status_code == 422
+    assert response.headers["X-Request-ID"] == "bad-limit"

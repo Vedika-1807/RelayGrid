@@ -227,6 +227,7 @@ class EventResponse(BaseModel):
     next_attempt_at: datetime | None = None
     last_error: str | None = None
     request_id: str | None = None
+    replayed_from_event_id: UUID | None = None
 
 
 class EventPage(BaseModel):
@@ -234,6 +235,43 @@ class EventPage(BaseModel):
     total: int
     limit: int
     offset: int
+MAX_BATCH_REPLAY_LIMIT = 100
+
+
+def event_to_response(event: Event) -> EventResponse:
+    return EventResponse(
+        id=event.id,
+        event_type=event.event_type,
+        payload=event.payload,
+        status=event.status,
+        attempts=event.attempts,
+        created_at=event.created_at,
+        delivered_at=event.delivered_at,
+        next_attempt_at=event.next_attempt_at,
+        last_error=event.last_error,
+        request_id=event.request_id,
+        replayed_from_event_id=event.replayed_from_event_id,
+    )
+
+
+class BatchReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    limit: int = Field(ge=1, le=MAX_BATCH_REPLAY_LIMIT)
+    event_type: str | None = Field(default=None, min_length=1, max_length=255)
+    created_after: datetime | None = None
+    created_before: datetime | None = None
+    dry_run: bool = False
+    skip_already_replayed: bool = True
+
+
+class BatchReplayResponse(BaseModel):
+    dry_run: bool
+    matched: int
+    replayed: int
+    skipped: int
+    matched_event_ids: list[UUID]
+    replay_event_ids: list[UUID]
 
 
 class AttemptResponse(BaseModel):
@@ -296,7 +334,7 @@ def health_check(db: Session = Depends(get_db)):
 def readiness_check(db: Session = Depends(get_db)):
     try:
         with suppress_instrumentation():
-            db.execute(text("SELECT processing_started_at, traceparent FROM events LIMIT 1"))
+            db.execute(text("SELECT processing_started_at, traceparent, replayed_from_event_id FROM events LIMIT 1"))
     except SQLAlchemyError:
         raise HTTPException(status_code=503, detail="Database schema unavailable") from None
     return {"status": "ready"}
@@ -492,6 +530,147 @@ def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depen
     ]
 
 
+@app.post("/v1/events/replay-failed", response_model=BatchReplayResponse, status_code=202)
+def replay_failed_events(
+    body: BatchReplayRequest,
+    request: Request,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_api_key),
+):
+    request_id = request_id_for(request)
+    response.headers["X-Request-ID"] = request_id
+
+    if idempotency_key is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,180}", idempotency_key):
+        raise HTTPException(status_code=422, detail="Invalid Idempotency-Key")
+
+    if body.created_after and body.created_before and body.created_after > body.created_before:
+        raise HTTPException(status_code=422, detail="created_after must be earlier than or equal to created_before")
+
+    try:
+        query = select(Event).where(Event.status == "failed")
+        if body.event_type:
+            query = query.where(Event.event_type == body.event_type)
+        if body.created_after is not None:
+            query = query.where(Event.created_at >= body.created_after)
+        if body.created_before is not None:
+            query = query.where(Event.created_at <= body.created_before)
+
+        query = query.order_by(Event.created_at.asc(), Event.id.asc()).limit(body.limit)
+        if not body.dry_run and db.bind and db.bind.dialect.name == "postgresql":
+            query = query.with_for_update(skip_locked=True)
+
+        candidates = db.scalars(query).all()
+        matched_ids = [event.id for event in candidates]
+
+        if body.dry_run:
+            response.status_code = 200
+            if metrics_enabled():
+                EVENTS_REPLAYED_TOTAL.labels(outcome="dry_run").inc()
+            logger.info(
+                "batch_replay_dry_run",
+                extra={
+                    "fields": {
+                        "request_id": request_id,
+                        "dry_run": True,
+                        "matched": len(matched_ids),
+                        "replayed": 0,
+                        "skipped": 0,
+                    }
+                },
+            )
+            return BatchReplayResponse(
+                dry_run=True,
+                matched=len(matched_ids),
+                replayed=0,
+                skipped=0,
+                matched_event_ids=matched_ids,
+                replay_event_ids=[],
+            )
+
+        replayed_ids: list[UUID] = []
+        skipped = 0
+
+        existing_replayed_sources: set[UUID] = set()
+        if body.skip_already_replayed and matched_ids:
+            existing_rows = db.scalars(
+                select(Event.replayed_from_event_id).where(
+                    Event.replayed_from_event_id.in_(matched_ids)
+                )
+            ).all()
+            existing_replayed_sources = {eid for eid in existing_rows if eid is not None}
+
+        for original in candidates:
+            if body.skip_already_replayed and original.id in existing_replayed_sources:
+                skipped += 1
+                continue
+
+            derived_key = f"{idempotency_key}:{original.id}" if idempotency_key else None
+            if derived_key:
+                existing_key = db.scalar(select(Event.id).where(Event.idempotency_key == derived_key))
+                if existing_key is not None:
+                    skipped += 1
+                    continue
+
+            replay = Event(
+                event_type=original.event_type,
+                payload=original.payload,
+                request_id=request_id,
+                idempotency_key=derived_key,
+                replayed_from_event_id=original.id,
+            )
+            links = telemetry.links(original.traceparent)
+            with telemetry.span("relaygrid.accept", SpanKind.PRODUCER, links=links) as span:
+                replay.traceparent = telemetry.traceparent()
+                db.add(replay)
+                try:
+                    db.flush()
+                except IntegrityError:
+                    db.rollback()
+                    skipped += 1
+                    continue
+                span.set_attribute("relaygrid.event.id", str(replay.id))
+                replayed_ids.append(replay.id)
+
+        db.commit()
+
+    except SQLAlchemyError:
+        db.rollback()
+        if metrics_enabled():
+            EVENTS_REPLAYED_TOTAL.labels(outcome="error").inc()
+        logger.exception("batch_replay_failed", extra={"fields": {"request_id": request_id}})
+        raise HTTPException(status_code=500, detail="Failed to replay failed events") from None
+
+    if metrics_enabled():
+        if replayed_ids:
+            EVENTS_REPLAYED_TOTAL.labels(outcome="accepted").inc(len(replayed_ids))
+        if skipped:
+            EVENTS_REPLAYED_TOTAL.labels(outcome="skipped").inc(skipped)
+
+    logger.info(
+        "batch_replay_completed",
+        extra={
+            "fields": {
+                "request_id": request_id,
+                "dry_run": False,
+                "matched": len(matched_ids),
+                "replayed": len(replayed_ids),
+                "skipped": skipped,
+                "replay_event_ids": [str(eid) for eid in replayed_ids],
+            }
+        },
+    )
+    return BatchReplayResponse(
+        dry_run=False,
+        matched=len(matched_ids),
+        replayed=len(replayed_ids),
+        skipped=skipped,
+        matched_event_ids=matched_ids,
+        replay_event_ids=replayed_ids,
+    )
+
+
 @app.post("/v1/events/{event_id}/replay", response_model=EventResponse, status_code=202)
 def replay_event(
     event_id: UUID,
@@ -507,22 +686,16 @@ def replay_event(
         raise HTTPException(status_code=404, detail="Event not found")
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
-    replay = Event(event_type=original.event_type, payload=original.payload, request_id=request_id)
+    replay = Event(
+        event_type=original.event_type,
+        payload=original.payload,
+        request_id=request_id,
+        replayed_from_event_id=original.id,
+    )
     save_event(db, replay, replay_of=original)
     if metrics_enabled():
         EVENTS_REPLAYED_TOTAL.labels(outcome="accepted").inc()
-    return EventResponse(
-        id=replay.id,
-        event_type=replay.event_type,
-        payload=replay.payload,
-        status=replay.status,
-        attempts=replay.attempts,
-        created_at=replay.created_at,
-        delivered_at=replay.delivered_at,
-        next_attempt_at=replay.next_attempt_at,
-        last_error=replay.last_error,
-        request_id=replay.request_id,
-    )
+    return event_to_response(replay)
 
 
 @app.post("/webhooks/test")
